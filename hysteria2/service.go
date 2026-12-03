@@ -48,6 +48,12 @@ type ServiceOptions struct {
 	MasqueradeHandler     http.Handler
 	BBRProfile            string
 	RealmOptions          *realm.Options
+
+	// SessionIdleTimeout closes an authenticated connection once it has had no
+	// open TCP stream or UDP session for this long, even while the client keeps
+	// it alive with QUIC keep-alives. The period starts when the last flow is
+	// closed, before the client acknowledges its final bytes. Zero disables it.
+	SessionIdleTimeout time.Duration
 }
 
 type ServerHandler interface {
@@ -71,6 +77,8 @@ type Service[U comparable] struct {
 	userMap               map[string]U
 	udpDisabled           bool
 	udpTimeout            time.Duration
+	sessionIdleTimeout    time.Duration
+	idleAfterFunc         func(time.Duration, func()) *time.Timer
 	handler               ServerHandler
 	masqueradeHandler     http.Handler
 	quicListener          io.Closer
@@ -141,6 +149,8 @@ func NewService[U comparable](options ServiceOptions) (*Service[U], error) {
 		userMap:               make(map[string]U),
 		udpDisabled:           options.UDPDisabled,
 		udpTimeout:            options.UDPTimeout,
+		sessionIdleTimeout:    options.SessionIdleTimeout,
+		idleAfterFunc:         time.AfterFunc,
 		handler:               options.Handler,
 		masqueradeHandler:     options.MasqueradeHandler,
 		bbrProfile:            bbrProfile,
@@ -253,6 +263,7 @@ func (s *Service[U]) handleConnection(connection *quic.Conn) {
 	}
 	_ = httpServer.ServeQUICConn(connection)
 	_ = connection.CloseWithError(0, "")
+	session.stopIdleTimer()
 }
 
 type serverSession[U comparable] struct {
@@ -266,6 +277,89 @@ type serverSession[U comparable] struct {
 	authUser      U
 	udpAccess     sync.RWMutex
 	udpConnMap    map[uint32]*udpPacketConn
+	idleAccess    sync.Mutex
+	activeFlows   int
+	idleTimer     *time.Timer
+	flowsClosed   bool
+}
+
+var errSessionIdle = E.Cause(os.ErrDeadlineExceeded, "session idle")
+
+func (s *serverSession[U]) startIdleTimer() {
+	if s.sessionIdleTimeout <= 0 {
+		return
+	}
+	s.idleAccess.Lock()
+	defer s.idleAccess.Unlock()
+	if s.activeFlows == 0 {
+		s.armIdleTimerLocked()
+	}
+}
+
+// acquireFlow and releaseFlow bracket each relayed TCP stream and UDP session,
+// and a masqueraded auth response.
+// acquireFlow reports whether the session still admits flows, which it stops
+// doing once it starts closing.
+func (s *serverSession[U]) acquireFlow() bool {
+	if s.sessionIdleTimeout <= 0 {
+		return true
+	}
+	s.idleAccess.Lock()
+	defer s.idleAccess.Unlock()
+	if s.flowsClosed {
+		return false
+	}
+	s.stopIdleTimerLocked()
+	s.activeFlows++
+	return true
+}
+
+func (s *serverSession[U]) releaseFlow() {
+	if s.sessionIdleTimeout <= 0 {
+		return
+	}
+	s.idleAccess.Lock()
+	defer s.idleAccess.Unlock()
+	s.activeFlows--
+	if s.activeFlows == 0 {
+		s.armIdleTimerLocked()
+	}
+}
+
+func (s *serverSession[U]) stopIdleTimer() {
+	s.idleAccess.Lock()
+	defer s.idleAccess.Unlock()
+	s.flowsClosed = true
+	s.stopIdleTimerLocked()
+}
+
+func (s *serverSession[U]) stopIdleTimerLocked() {
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+}
+
+func (s *serverSession[U]) armIdleTimerLocked() {
+	if s.flowsClosed {
+		return
+	}
+	s.stopIdleTimerLocked()
+	var timer *time.Timer
+	timer = s.idleAfterFunc(s.sessionIdleTimeout, func() {
+		// The callback can start before the timer has been assigned.
+		s.idleAccess.Lock()
+		idle := s.idleTimer == timer && s.quicConn.Context().Err() == nil
+		if idle {
+			s.idleTimer = nil
+			s.flowsClosed = true
+		}
+		s.idleAccess.Unlock()
+		if idle {
+			s.closeWithError(errSessionIdle)
+		}
+	})
+	s.idleTimer = timer
 }
 
 func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -290,6 +384,9 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var rxAuto bool
 		if s.receiveBPS > 0 && s.ignoreClientBandwidth && request.Rx == 0 {
 			s.logger.Debug("process connection from ", r.RemoteAddr, ": BBR disabled by server")
+			if s.acquireFlow() {
+				defer s.releaseFlow()
+			}
 			s.masqueradeHandler.ServeHTTP(w, r)
 			return
 		} else if !(s.receiveBPS == 0 && s.ignoreClientBandwidth) && request.Rx > 0 {
@@ -311,6 +408,7 @@ func (s *serverSession[U]) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			RxAuto:     rxAuto,
 		})
 		w.WriteHeader(protocol.StatusAuthOK)
+		s.startIdleTimer()
 		if s.ctx.Done() != nil {
 			go func() {
 				select {
@@ -356,7 +454,12 @@ func (s *serverSession[U]) handleStream(stream *quic.Stream) error {
 	if err != nil {
 		return E.New("read TCP request")
 	}
-	s.handler.NewConnectionEx(auth.ContextWithUser(s.ctx, s.authUser), &serverConn{Stream: stream}, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddr(destinationString).Unwrap(), nil)
+	if !s.acquireFlow() {
+		stream.CancelRead(0)
+		stream.Close()
+		return nil
+	}
+	s.handler.NewConnectionEx(auth.ContextWithUser(s.ctx, s.authUser), &serverConn{Stream: stream, onClose: s.releaseFlow}, M.SocksaddrFromNet(s.quicConn.RemoteAddr()).Unwrap(), M.ParseSocksaddr(destinationString).Unwrap(), nil)
 	return nil
 }
 
@@ -388,6 +491,8 @@ func (s *serverSession[U]) closeWithError(err error) {
 type serverConn struct {
 	*quic.Stream
 	responseWritten bool
+	onClose         func()
+	closeOnce       sync.Once
 }
 
 func (c *serverConn) HandshakeFailure(err error) error {
@@ -444,5 +549,6 @@ func (c *serverConn) Close() error {
 	// quic-go's Stream.Close does not unblock a Write blocked on flow control,
 	// but a past write deadline does; buffered data and the FIN are unaffected.
 	c.Stream.SetWriteDeadline(time.Now())
+	c.closeOnce.Do(c.onClose)
 	return err
 }
